@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -35,15 +36,68 @@ MAX_IPA_SIZE = 2 * 1024**3
 MAX_PLIST_SIZE = 4 * 1024**2
 MAX_ENTITLEMENTS_SCAN_SIZE = 256 * 1024**2
 TELEGRAM_TIMEOUT_SECONDS = 45 * 60
+APPLE_FETCH_MAX_ATTEMPTS = 3
+APPLE_FETCH_RETRY_DELAY_SECONDS = 2
+DOWNLOAD_MAX_ATTEMPTS = 3
+POLL_INTERVAL_SECONDS = 10
+POLL_MAX_BACKOFF_SECONDS = 60
+POLL_MAX_CONSECUTIVE_ERRORS = 10
+MAX_LOG_TEXT_LENGTH = 300
 DEFAULT_RELEASE_NOTES = "Decrypted App Store build. This project adds no tweaks."
 LC_CODE_SIGNATURE = 0x1D
 CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
 CSMAGIC_ENTITLEMENTS = 0xFADE7171
 CSSLOT_ENTITLEMENTS = 5
+RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+BOT_FATAL_ERROR_PATTERNS = (
+    re.compile(r"unavailable in the supported regions|does not exist", re.IGNORECASE),
+    re.compile(r"\b(?:daily|rate)\s+limit\b|\blimit\s+reached\b|\breached\s+your\s+limit\b", re.IGNORECASE),
+    re.compile(r"\b(?:subscription|premium)\s+required\b|\brequires\s+a\s+subscription\b", re.IGNORECASE),
+    re.compile(r"\b(?:account|you)\s+(?:is|are|has been|have been)\s+banned\b", re.IGNORECASE),
+    re.compile(r"\b(?:failed|could not|unable|cannot)\s+(?:to\s+)?decrypt\b", re.IGNORECASE),
+)
 
 
 class UpdateError(RuntimeError):
     pass
+
+
+def _escape_workflow_command(value: str) -> str:
+    return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _truncate_text(text: str, limit: int = MAX_LOG_TEXT_LENGTH) -> str:
+    normalized = " ".join(text.replace("\0", "").split())
+    if len(normalized) <= limit:
+        return normalized
+    return normalized[: limit - 3] + "..."
+
+
+def _log_info(message: str) -> None:
+    print(message, flush=True)
+
+
+def _log_warning(message: str) -> None:
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::warning::{_escape_workflow_command(message)}", flush=True)
+    print(f"warning: {message}", file=sys.stderr, flush=True)
+
+
+def _log_error(message: str) -> None:
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::error::{_escape_workflow_command(message)}", flush=True)
+    print(f"error: {message}", file=sys.stderr, flush=True)
+
+
+def _write_step_summary(markdown: str) -> None:
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary_path:
+        return
+    try:
+        with Path(summary_path).open("a", encoding="utf-8") as handle:
+            handle.write(markdown.rstrip() + "\n")
+    except OSError as exc:
+        print(f"warning: could not write step summary: {exc}", file=sys.stderr, flush=True)
 
 
 @dataclass(frozen=True)
@@ -238,6 +292,8 @@ def inspect_ipa(path: Path) -> IpaMetadata:
         raise UpdateError(f"IPA not found: {path}")
 
     size = path.stat().st_size
+    if size == 0:
+        raise UpdateError("IPA file is empty")
     if size >= MAX_IPA_SIZE:
         raise UpdateError("IPA must be smaller than GitHub's 2 GiB release limit")
 
@@ -343,14 +399,34 @@ def fetch_apple_metadata() -> dict[str, Any]:
         f"https://itunes.apple.com/lookup?id={APP_STORE_ID}&country=us",
         headers={"User-Agent": "discord-altstore-source/1"},
     )
-    try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            payload = json.load(response)
-        result = payload.get("results", [])[0]
-        return result if isinstance(result, dict) else {}
-    except (OSError, ValueError, IndexError, KeyError) as exc:
-        print(f"warning: could not refresh App Store metadata: {exc}", file=sys.stderr)
-        return {}
+    last_error: Exception | None = None
+    for attempt in range(1, APPLE_FETCH_MAX_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                payload = json.load(response)
+            if not isinstance(payload, dict):
+                raise ValueError("iTunes lookup response was not a JSON object")
+            results = payload.get("results")
+            if not isinstance(results, list) or not results:
+                raise ValueError("iTunes lookup response contained no results")
+            result = results[0]
+            return result if isinstance(result, dict) else {}
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            if exc.code not in RETRYABLE_HTTP_STATUSES or attempt == APPLE_FETCH_MAX_ATTEMPTS:
+                break
+        except (OSError, ValueError) as exc:
+            last_error = exc
+            if attempt == APPLE_FETCH_MAX_ATTEMPTS:
+                break
+        delay = APPLE_FETCH_RETRY_DELAY_SECONDS * (2 ** (attempt - 1))
+        _log_warning(
+            f"App Store metadata request failed (attempt {attempt}/{APPLE_FETCH_MAX_ATTEMPTS}): "
+            f"{last_error}; retrying in {delay}s"
+        )
+        time.sleep(delay)
+    _log_warning(f"could not refresh App Store metadata: {last_error}")
+    return {}
 
 
 def _screenshot_entries(values: Any, require_dimensions: bool = False) -> list[dict[str, Any]]:
@@ -550,6 +626,32 @@ def is_expected_ipa_message(message: Any, bot_id: int, after_id: int) -> bool:
     )
 
 
+def is_bot_reply_message(message: Any, bot_id: int, after_id: int) -> bool:
+    return bool(
+        getattr(message, "id", 0) > after_id
+        and getattr(message, "sender_id", None) == bot_id
+        and getattr(message, "chat_id", None) == bot_id
+        and not getattr(message, "out", False)
+    )
+
+
+def _bot_message_text(message: Any) -> str:
+    for attr in ("raw_text", "message", "text"):
+        value = getattr(message, attr, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _bot_fatal_error(text: str) -> str | None:
+    if not text:
+        return None
+    for pattern in BOT_FATAL_ERROR_PATTERNS:
+        if pattern.search(text):
+            return _truncate_text(text)
+    return None
+
+
 def _telegram_settings() -> tuple[int, str, str]:
     missing = [
         name
@@ -574,6 +676,81 @@ def _expected_bot_id() -> int:
         raise UpdateError("EEVEE_BOT_ID must be an integer") from exc
 
 
+def _load_telethon_errors() -> tuple[type[BaseException] | None, tuple[type[BaseException], ...]]:
+    try:
+        from telethon.errors import FloodWaitError, RPCError
+    except ImportError:
+        return None, ()
+    return FloodWaitError, (RPCError,)
+
+
+async def _download_ipa_with_retries(
+    client: Any,
+    document: Any,
+    destination: Path,
+    remote_size: int | None,
+    deadline: float,
+    flood_wait_cls: type[BaseException] | None,
+    rpc_error_classes: tuple[type[BaseException], ...],
+) -> Path:
+    last_error: Exception | None = None
+    retryable = (OSError, TimeoutError, *rpc_error_classes)
+    for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        destination.unlink(missing_ok=True)
+        try:
+            _log_info(f"Downloading IPA from Eevee (attempt {attempt}/{DOWNLOAD_MAX_ATTEMPTS})...")
+            await asyncio.wait_for(
+                client.download_file(
+                    document,
+                    file=str(destination),
+                    part_size_kb=512,
+                    file_size=remote_size,
+                ),
+                timeout=max(1, remaining),
+            )
+            if not destination.is_file():
+                raise UpdateError("Telegram did not create the downloaded IPA file")
+            actual_size = destination.stat().st_size
+            if actual_size == 0:
+                destination.unlink(missing_ok=True)
+                raise OSError("Downloaded IPA file was empty")
+            if remote_size is not None and actual_size != remote_size:
+                destination.unlink(missing_ok=True)
+                raise OSError(
+                    f"Downloaded IPA size mismatch (expected {remote_size} bytes, got {actual_size})"
+                )
+            _log_info(f"Downloaded IPA ({actual_size} bytes).")
+            return destination
+        except BaseException as exc:
+            if flood_wait_cls is not None and isinstance(exc, flood_wait_cls):
+                wait_seconds = int(getattr(exc, "seconds", 0)) + 1
+                remaining = deadline - time.monotonic()
+                if wait_seconds >= remaining:
+                    raise UpdateError(
+                        f"Telegram flood wait ({wait_seconds}s) exceeds remaining timeout"
+                    ) from exc
+                last_error = exc  # type: ignore[assignment]
+                _log_warning(f"Telegram flood wait during download; sleeping {wait_seconds}s")
+                await asyncio.sleep(wait_seconds)
+                continue
+            if isinstance(exc, UpdateError) or not isinstance(exc, retryable):
+                raise
+            last_error = exc
+            destination.unlink(missing_ok=True)
+            if attempt == DOWNLOAD_MAX_ATTEMPTS:
+                break
+            delay = min(15 * attempt, max(1, int(deadline - time.monotonic())))
+            _log_warning(
+                f"IPA download failed (attempt {attempt}/{DOWNLOAD_MAX_ATTEMPTS}): "
+                f"{exc}; retrying in {delay}s"
+            )
+            await asyncio.sleep(delay)
+    raise UpdateError(f"Failed to download IPA from Eevee after {DOWNLOAD_MAX_ATTEMPTS} attempts: {last_error}")
+
+
 async def download_from_eevee(app_url: str, destination: Path) -> Path:
     try:
         from telethon import TelegramClient
@@ -581,10 +758,18 @@ async def download_from_eevee(app_url: str, destination: Path) -> Path:
     except ImportError as exc:
         raise UpdateError("Install dependencies with: python -m pip install -r requirements.txt") from exc
 
+    flood_wait_cls, rpc_error_classes = _load_telethon_errors()
+    transient_poll_errors = (ConnectionError, OSError, TimeoutError, *rpc_error_classes)
+
     api_id, api_hash, session = _telegram_settings()
     client = TelegramClient(StringSession(session), api_id, api_hash)
-    await client.connect()
+    last_bot_reply: str | None = None
+    seen_replies: dict[int, str] = {}
+    consecutive_errors = 0
+
     try:
+        _log_info("Connecting to Telegram...")
+        await client.connect()
         if not await client.is_user_authorized():
             raise UpdateError("TELEGRAM_SESSION is no longer authorized")
         bot = await client.get_entity(BOT_USERNAME)
@@ -592,34 +777,113 @@ async def download_from_eevee(app_url: str, destination: Path) -> Path:
         if not getattr(bot, "bot", False) or username != BOT_USERNAME or bot.id != _expected_bot_id():
             raise UpdateError("Telegram resolved an unexpected Eevee bot identity")
 
-        sent = await client.send_message(bot, app_url)
+        _log_info(f"Sending App Store URL to @{BOT_USERNAME}...")
+        try:
+            sent = await client.send_message(bot, app_url)
+        except BaseException as exc:
+            if flood_wait_cls is not None and isinstance(exc, flood_wait_cls):
+                raise UpdateError(
+                    f"Telegram rate limit while contacting @{BOT_USERNAME} "
+                    f"(retry in {getattr(exc, 'seconds', 'unknown')}s)"
+                ) from exc
+            raise
+
+        _log_info(
+            f"Waiting for @{BOT_USERNAME} response (timeout: {TELEGRAM_TIMEOUT_SECONDS // 60}m)..."
+        )
         deadline = time.monotonic() + TELEGRAM_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
-            async for message in client.iter_messages(bot, min_id=sent.id, reverse=True):
-                if not is_expected_ipa_message(message, bot.id, sent.id):
-                    continue
-                remote_size = getattr(getattr(message, "file", None), "size", None)
-                if remote_size is not None and remote_size >= MAX_IPA_SIZE:
-                    raise UpdateError("Eevee returned an IPA at or above GitHub's 2 GiB limit")
-                destination.unlink(missing_ok=True)
+            try:
+                async for message in client.iter_messages(bot, min_id=sent.id, reverse=True):
+                    if is_expected_ipa_message(message, bot.id, sent.id):
+                        remote_size = getattr(getattr(message, "file", None), "size", None)
+                        if remote_size == 0:
+                            raise UpdateError("Eevee returned an empty IPA document")
+                        if remote_size is not None and remote_size >= MAX_IPA_SIZE:
+                            raise UpdateError("Eevee returned an IPA at or above GitHub's 2 GiB limit")
+                        return await _download_ipa_with_retries(
+                            client,
+                            message.document,
+                            destination,
+                            remote_size,
+                            deadline,
+                            flood_wait_cls,
+                            rpc_error_classes,
+                        )
+                    if not is_bot_reply_message(message, bot.id, sent.id):
+                        continue
+                    msg_id = int(getattr(message, "id", 0))
+                    text = _bot_message_text(message)
+                    file = getattr(message, "file", None)
+                    file_name = getattr(file, "name", None) if file is not None else None
+                    if text:
+                        summary = _truncate_text(text)
+                        if file_name:
+                            summary = f"{summary} [attachment: {_truncate_text(str(file_name), 100)}]"
+                    elif file_name:
+                        summary = f"[non-IPA attachment: {_truncate_text(str(file_name), 100)}]"
+                    elif getattr(message, "fwd_from", None) is not None:
+                        summary = "[forwarded message ignored]"
+                    else:
+                        continue
+                    if seen_replies.get(msg_id) != summary:
+                        seen_replies[msg_id] = summary
+                        last_bot_reply = summary
+                        _log_info(f"@{BOT_USERNAME} replied (msg {msg_id}): {summary}")
+                    fatal_reason = _bot_fatal_error(text)
+                    if fatal_reason is not None:
+                        raise UpdateError(f"Eevee rejected the request: {fatal_reason}")
+                consecutive_errors = 0
                 remaining = deadline - time.monotonic()
-                await asyncio.wait_for(
-                    client.download_file(
-                        message.document,
-                        file=str(destination),
-                        part_size_kb=512,
-                        file_size=remote_size,
-                    ),
-                    timeout=max(1, remaining),
+                if remaining > 0:
+                    await asyncio.sleep(min(POLL_INTERVAL_SECONDS, remaining))
+            except BaseException as exc:
+                if flood_wait_cls is not None and isinstance(exc, flood_wait_cls):
+                    wait_seconds = int(getattr(exc, "seconds", 0)) + 1
+                    remaining = deadline - time.monotonic()
+                    if wait_seconds >= remaining:
+                        raise UpdateError(
+                            f"Telegram flood wait ({wait_seconds}s) exceeds remaining timeout"
+                        ) from exc
+                    _log_warning(f"Telegram flood wait while polling; sleeping {wait_seconds}s")
+                    await asyncio.sleep(wait_seconds)
+                    continue
+                if isinstance(exc, UpdateError) or not isinstance(exc, transient_poll_errors):
+                    raise
+                consecutive_errors += 1
+                if consecutive_errors >= POLL_MAX_CONSECUTIVE_ERRORS:
+                    raise UpdateError(
+                        f"Lost communication with Telegram after {consecutive_errors} consecutive errors: {exc}"
+                    ) from exc
+                backoff = min(POLL_INTERVAL_SECONDS * (2 ** (consecutive_errors - 1)), POLL_MAX_BACKOFF_SECONDS)
+                remaining = deadline - time.monotonic()
+                _log_warning(
+                    f"Transient Telegram error while polling ({consecutive_errors}/{POLL_MAX_CONSECUTIVE_ERRORS}): "
+                    f"{exc}; retrying in {min(backoff, max(0, remaining)):.0f}s"
                 )
-                if not destination.is_file():
-                    raise UpdateError("Telegram did not download the IPA")
-                return destination
-            await asyncio.sleep(10)
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(backoff, remaining))
+                try:
+                    is_connected = client.is_connected()
+                    if not is_connected:
+                        await client.connect()
+                        if not await client.is_user_authorized():
+                            raise UpdateError("TELEGRAM_SESSION is no longer authorized")
+                except UpdateError:
+                    raise
+                except Exception as reconnect_exc:
+                    _log_warning(f"Telegram reconnect attempt failed: {reconnect_exc}")
     finally:
-        await client.disconnect()
+        try:
+            await client.disconnect()
+        except Exception as exc:
+            _log_warning(f"Failed to disconnect Telegram cleanly: {exc}")
 
-    raise UpdateError("Eevee did not return a direct IPA document within 45 minutes")
+    timeout_msg = f"Eevee did not return a direct IPA document within {TELEGRAM_TIMEOUT_SECONDS // 60} minutes"
+    if last_bot_reply:
+        timeout_msg = f"{timeout_msg} (last bot reply: {last_bot_reply})"
+    raise UpdateError(timeout_msg)
 
 
 def _set_github_secret(repository: str, name: str, value: str) -> None:
@@ -699,15 +963,58 @@ def _github_output(values: dict[str, str]) -> None:
         print(json.dumps(values, indent=2))
 
 
+def _current_published_version(source: dict[str, Any]) -> dict[str, Any] | None:
+    versions = source["apps"][0]["versions"]
+    if not versions or not isinstance(versions[0], dict):
+        return None
+    latest = versions[0]
+    if not latest.get("version") or not latest.get("downloadURL") or not latest.get("sha256"):
+        return None
+    return latest
+
+
 def run_update(args: argparse.Namespace) -> None:
     app_url = validate_app_store_url(args.app_store_url)
     source_path = Path(args.source).resolve()
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    existing_source = _load_source(source_path)
+    apple = fetch_apple_metadata()
+    apple_version = apple.get("version") if isinstance(apple.get("version"), str) else ""
+
+    if not args.ipa and not args.force and apple_version:
+        latest = _current_published_version(existing_source)
+        if latest is not None and latest.get("version") == apple_version:
+            latest_build = str(latest.get("buildVersion", ""))
+            reason = f"App Store version {apple_version} (build {latest_build}) is already published in source.json"
+            _log_info(f"Up to date: {reason}. Skipping Eevee download.")
+            _github_output(
+                {
+                    "changed": "false",
+                    "skipped": "true",
+                    "version": apple_version,
+                    "build": latest_build,
+                    "tag": "",
+                    "asset_name": "",
+                    "asset_path": "",
+                    "sha256": "",
+                    "release_notes": "",
+                    "reason": reason,
+                }
+            )
+            _write_step_summary(
+                f"### Discord AltStore Source Update\n\n"
+                f"- **Status:** Skipped (already up to date)\n"
+                f"- **Version:** `{apple_version}` (`{latest_build}`)\n"
+            )
+            return
+
     if args.ipa:
         downloaded = Path(args.ipa).resolve()
     else:
+        if apple_version:
+            _log_info(f"Checking Eevee for Discord App Store version {apple_version}...")
         downloaded = asyncio.run(download_from_eevee(app_url, output_dir / "telegram-download.ipa"))
 
     metadata = inspect_ipa(downloaded)
@@ -724,13 +1031,12 @@ def run_update(args: argparse.Namespace) -> None:
             downloaded.replace(asset_path)
         else:
             shutil.copy2(downloaded, asset_path)
-    apple = fetch_apple_metadata()
-    existing_source = _load_source(source_path)
     release_notes = _release_notes(apple, existing_source["apps"][0]["versions"], metadata.version)
     changed = update_source(source_path, metadata, download_url, apple)
     _github_output(
         {
             "changed": str(changed).lower(),
+            "skipped": "false",
             "version": metadata.version,
             "build": metadata.build,
             "tag": tag,
@@ -738,10 +1044,17 @@ def run_update(args: argparse.Namespace) -> None:
             "asset_path": asset_path.as_posix(),
             "sha256": metadata.sha256,
             "release_notes": release_notes,
+            "reason": "",
         }
     )
     status = "Prepared" if changed else "Verified"
-    print(f"{status} Discord {metadata.version} ({metadata.build}).")
+    _log_info(f"{status} Discord {metadata.version} ({metadata.build}).")
+    _write_step_summary(
+        f"### Discord AltStore Source Update\n\n"
+        f"- **Status:** {status}\n"
+        f"- **Version:** `{metadata.version}` (`{metadata.build}`)\n"
+        f"- **Release tag:** `{tag}`\n"
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -757,6 +1070,11 @@ def build_parser() -> argparse.ArgumentParser:
     update.add_argument("--source", default="source.json")
     update.add_argument("--output-dir", default="dist")
     update.add_argument("--repository", default=DEFAULT_REPOSITORY)
+    update.add_argument(
+        "--force",
+        action="store_true",
+        help="query Eevee even when source.json already matches the App Store version",
+    )
     return parser
 
 
@@ -768,8 +1086,18 @@ def main() -> int:
         else:
             run_update(args)
         return 0
-    except (UpdateError, OSError, subprocess.SubprocessError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    except KeyboardInterrupt:
+        _log_error("Interrupted")
+        return 130
+    except (UpdateError, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+        message = str(exc) or type(exc).__name__
+        _log_error(message)
+        _write_step_summary(f"### Discord AltStore Source Update\n\n- **Status:** Failed\n- **Error:** {message}\n")
+        return 1
+    except Exception as exc:
+        message = f"{type(exc).__name__}: {exc}"
+        _log_error(message)
+        _write_step_summary(f"### Discord AltStore Source Update\n\n- **Status:** Failed\n- **Error:** {message}\n")
         return 1
 
 

@@ -2,6 +2,12 @@ name: Update source
 
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: Force querying Eevee even if source.json matches the App Store version
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -32,9 +38,17 @@ jobs:
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION }}
           EEVEE_BOT_ID: ${{ vars.EEVEE_BOT_ID }}
-        run: python updater.py update "https://apps.apple.com/us/app/discord-talk-play-hang-out/id985746746"
+          FORCE: ${{ inputs.force }}
+        shell: bash
+        run: |
+          args=("https://apps.apple.com/us/app/discord-talk-play-hang-out/id985746746")
+          if [ "${FORCE:-false}" = "true" ]; then
+            args+=(--force)
+          fi
+          python updater.py update "${args[@]}"
 
       - name: Publish IPA release
+        if: steps.update.outputs.skipped != 'true' && steps.update.outputs.asset_path != ''
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.update.outputs.tag }}
@@ -46,38 +60,104 @@ jobs:
           RELEASE_NOTES: ${{ steps.update.outputs.release_notes }}
         shell: bash
         run: |
-          release_notes_body=$RELEASE_NOTES
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            remote_digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
-              --jq ".assets[] | select(.name == \"$ASSET_NAME\") | .digest")
+          set -euo pipefail
+
+          retry() {
+            local max_attempts=3
+            local attempt=1
+            local delay=5
+            until "$@"; do
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                return 1
+              fi
+              echo "::warning::Command failed (attempt $attempt/$max_attempts); retrying in ${delay}s..." >&2
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
+
+          if [ ! -s "$ASSET_PATH" ]; then
+            echo "::error::Prepared IPA asset is missing or empty: $ASSET_PATH" >&2
+            exit 1
+          fi
+
+          notes_file=$(mktemp)
+          release_file=$(mktemp)
+          err_file=$(mktemp)
+          trap 'rm -f "$notes_file" "$release_file" "$err_file"' EXIT
+          printf '%s' "$RELEASE_NOTES" > "$notes_file"
+
+          release_exists=false
+          check_release() {
+            if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" >"$release_file" 2>"$err_file"; then
+              release_exists=true
+              return 0
+            fi
+            if grep -q "HTTP 404" "$err_file"; then
+              release_exists=false
+              return 0
+            fi
+            cat "$err_file" >&2
+            return 1
+          }
+          retry check_release
+
+          if [ "$release_exists" = "true" ]; then
+            remote_digest=$(jq -r --arg name "$ASSET_NAME" \
+              '.assets[]? | select(.name == $name) | .digest // empty' "$release_file" | head -n 1)
             if [ -z "$remote_digest" ] || [ "$remote_digest" = "null" ]; then
-              gh release upload "$TAG" "$ASSET_PATH"
+              retry gh release upload "$TAG" "$ASSET_PATH"
             elif [ "$remote_digest" != "sha256:$SHA256" ]; then
-              echo "Existing release asset checksum does not match." >&2
+              echo "::error::Existing release asset checksum does not match ($remote_digest != sha256:$SHA256)." >&2
               exit 1
             fi
-            existing_notes=$(gh release view "$TAG" --json body --jq .body)
-            if [ "$existing_notes" != "$release_notes_body" ]; then
-              gh release edit "$TAG" --notes "$release_notes_body"
+            existing_notes=$(jq -r '.body // ""' "$release_file")
+            if [ "$existing_notes" != "$RELEASE_NOTES" ]; then
+              retry gh release edit "$TAG" --notes-file "$notes_file"
             fi
+            echo "Verified existing release $TAG."
           else
-            gh release create "$TAG" "$ASSET_PATH" \
+            retry gh release create "$TAG" "$ASSET_PATH" \
               --title "Discord $VERSION ($BUILD)" \
-              --notes "$release_notes_body"
+              --notes-file "$notes_file"
+            echo "Created release $TAG."
           fi
 
       - name: Commit source update
-        if: steps.update.outputs.changed == 'true'
+        if: steps.update.outputs.skipped != 'true' && steps.update.outputs.changed == 'true'
         env:
           VERSION: ${{ steps.update.outputs.version }}
           BUILD: ${{ steps.update.outputs.build }}
         shell: bash
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add source.json
+          if git diff --cached --quiet; then
+            echo "No staged changes in source.json."
+            exit 0
+          fi
           git commit -m "chore(source): add Discord $VERSION ($BUILD)"
-          git push
+
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Failed to push source update after 3 attempts." >&2
+              exit 1
+            fi
+            echo "::warning::git push rejected (attempt $attempt/3); rebasing onto origin/main and retrying..." >&2
+            git fetch origin main
+            if ! git rebase origin/main; then
+              git rebase --abort >/dev/null 2>&1 || true
+              echo "::error::Rebase conflict while pushing source.json update." >&2
+              exit 1
+            fi
+            sleep "$((attempt * 2))"
+          done
 
       - name: Update workflow badge
         if: always()
@@ -86,6 +166,7 @@ jobs:
           STATUS: ${{ job.status }}
         shell: bash
         run: |
+          set -euo pipefail
           if [ "$STATUS" = "success" ]; then
             message=passing
             color=006c37
@@ -93,12 +174,31 @@ jobs:
             message="not passing"
             color=ED4245
           fi
-          printf '{"schemaVersion":1,"label":"Update Source","message":"%s","color":"%s","labelColor":"5865F2"}\n' "$message" "$color" > badge.json
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rebase --abort >/dev/null 2>&1 || true
+          git fetch origin main
+          git reset --hard origin/main
+          printf '{"schemaVersion":1,"label":"Update Source","message":"%s","color":"%s","labelColor":"5865F2"}\n' "$message" "$color" > badge.json
           git add badge.json
           if git diff --cached --quiet; then
             exit 0
           fi
           git commit -m "chore: update workflow badge"
-          git push
+
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::warning::Failed to push workflow badge after 3 attempts." >&2
+              exit 1
+            fi
+            git fetch origin main
+            if ! git rebase origin/main; then
+              git rebase --abort >/dev/null 2>&1 || true
+              echo "::warning::Rebase conflict while updating workflow badge." >&2
+              exit 1
+            fi
+            sleep "$((attempt * 2))"
+          done
